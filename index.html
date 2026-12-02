@@ -97,19 +97,21 @@ const shipItem=c=>SHIP_INC[zoneOf(c)];
 const PROXIES=[
   u=>'https://api.allorigins.win/raw?url='+encodeURIComponent(u),
   u=>'https://corsproxy.io/?url='+encodeURIComponent(u),
+  u=>'https://api.cors.lol/?url='+encodeURIComponent(u),
   u=>'https://corsproxy.org/?url='+encodeURIComponent(u),
   u=>'https://api.codetabs.com/v1/proxy/?quest='+encodeURIComponent(u),
-  u=>'https://cors.eu.org/'+u
+  u=>'https://api.allorigins.win/get?url='+encodeURIComponent(u)
 ];
-const fetchT=async(u,o,ms=15000)=>{const c=new AbortController(),t=setTimeout(()=>c.abort(),ms);try{return await fetch(u,{...o,signal:c.signal})}finally{clearTimeout(t)}};
+const fetchT=async(u,o,ms=18000)=>{const c=new AbortController(),t=setTimeout(()=>c.abort(),ms);try{return await fetch(u,{...o,signal:c.signal})}finally{clearTimeout(t)}};
 const CACHE={};            // chemin -> texte JSON (pour le cache Firestore)
 let cacheDirty=false;
+const withT=(pr,ms)=>Promise.race([pr,new Promise((_,rej)=>setTimeout(()=>rej(new Error('timeout')),ms))]);
 async function cacheGet(p){
   try{const c=localStorage.getItem('wds_c_'+p);if(c)return c}catch(e){}
   try{
-    const F=await getFB();if(!F)return null;
-    const d=await F.getDoc(F.doc(F.db,'settings','printful_cache'));
-    if(d.exists()){const m=JSON.parse(d.data().data||'{}');if(m[p])return m[p]}
+    const F=await withT(getFB(),6000).catch(()=>null);if(!F)return null;
+    const d=await withT(F.getDoc(F.doc(F.db,'settings','printful_cache')),6000).catch(()=>null);
+    if(d&&d.exists&&d.exists()){const m=JSON.parse(d.data().data||'{}');if(m[p])return m[p]}
   }catch(e){}
   return null;
 }
@@ -121,28 +123,32 @@ async function cachePush(){
 async function api(p,opt={}){
   const url='https://api.printful.com'+p,isGet=!opt.method||opt.method==='GET';
   const o={...opt,headers:{...(opt.headers||{}),Authorization:'Bearer '+TOKEN}};
-  const attempt=f=>fetchT(f(url),o).then(async r=>{
-    const txt=await r.text();let j;
-    try{j=JSON.parse(txt)}catch(e){throw new Error('Réponse proxy invalide')}
-    if(!r.ok||(j&&j.code&&j.code>=400)){const er=new Error((j.error&&j.error.message)||j.error||j.result||('HTTP '+r.status));er.api=(r.status===401||r.status===404||r.status===400)&&!!(j&&j.error);throw er}
-    return {j,txt};
-  });
-  // Remplace Promise.any (incompatible iOS < 14.5 et vieux Android)
-  const anyP=ps=>new Promise((res,rej)=>{
-    const errs=new Array(ps.length);let n=ps.length;
-    if(!n)return rej(new Error('aucun relais'));
-    ps.forEach((p,i)=>Promise.resolve(p).then(res,e=>{errs[i]=e;if(--n===0){const er=new Error('tous les relais ont échoué');er.errors=errs;rej(er)}}));
-  });
-  let out;
-  try{
-    if(isGet){
-      out=await anyP(PROXIES.map(attempt));
-    }else{ // POST : séquentiel pour ne jamais créer 2 commandes
-      let last;for(const f of PROXIES){try{out=await attempt(f);break}catch(e){last=e;if(e.api)throw e}}
-      if(!out)throw last||new Error('Aucun relais disponible');
+  // Remplace Promise.any (incompatible iOS < 14.5 / vieux Android)
+  const anyP=ps=>new Promise((res,rej)=>{const errs=[];let n=ps.length;if(!n)return rej(new Error('aucun relais'));ps.forEach((p,i)=>Promise.resolve(p).then(res,e=>{errs[i]=e;if(--n===0){const er=new Error('tous les relais ont échoué');er.errors=errs;rej(er)}}))});
+  // Accepte aussi la variante allorigins /get qui enveloppe la réponse dans {contents,status}
+  const parseR=async r=>{
+    const txt=await r.text();let j=null;
+    try{j=JSON.parse(txt)}catch(e){
+      try{const w=JSON.parse(txt);if(w&&typeof w.contents==='string')j=JSON.parse(w.contents)}catch(_){}
+      if(j===null)throw new Error('Réponse proxy invalide');
     }
-  }catch(e){
-    const errs=e&&e.errors?e.errors:[e];
+    if(!r.ok||(j&&j.code&&j.code>=400)){const er=new Error((j.error&&j.error.message)||j.error||j.result||('HTTP '+r.status));er.api=(r.status===401||r.status===404||r.status===400)&&!!(j&&j.error);throw er}
+    return {j,txt:JSON.stringify(j)};
+  };
+  const attempt=(f,u,oo)=>fetchT(f(u),oo).then(parseR);
+  const W1=PROXIES.slice(0,2),W2=PROXIES.slice(2);
+  let out=null,lastErr=null;
+  const wave=fs=>anyP(fs.map(f=>attempt(f,url,o))).catch(e=>{lastErr=e;throw e});
+  if(isGet){
+    try{out=await attempt(u=>u,url,o)}catch(e){lastErr=e}   // 1) tentative directe (échoue vite si CORS)
+    if(!out)try{out=await wave(W1)}catch(e){}               // 2) relais les plus fiables, en parallèle
+    if(!out)try{out=await wave(W2)}catch(e){}               // 3) relais de secours
+    if(!out)try{out=await wave(W1)}catch(e){}               // 4) 2e chance (réseau mobile instable)
+  }else{ // POST : séquentiel pour ne jamais créer 2 commandes
+    for(const f of PROXIES){try{out=await attempt(f,url,o);break}catch(e){lastErr=e;if(e.api)throw e}}
+  }
+  if(!out){
+    const errs=(lastErr&&lastErr.errors)||[lastErr];
     const apiErr=errs.find(x=>x&&x.api);
     if(apiErr)throw apiErr;
     if(isGet){
@@ -225,19 +231,19 @@ async function loadProducts(){
     loadPrices(list);
     L.querySelectorAll('.card').forEach(c=>c.onclick=()=>openProd(c.dataset.id));
   };
-  // Mobile : afficher immédiatement le cache (localStorage ou Firestore) pendant que le réseau répond
+  // Mobile : afficher tout de suite le cache (appareil ou Firestore) pendant que le réseau répond
   const cached=await cacheGet(PATH);
-  if(cached){
-    try{const j=JSON.parse(cached);if(j.result&&j.result.length)renderList(j.result)}catch(_){}
-  }
+  if(cached){try{const j=JSON.parse(cached);if(j.result&&j.result.length)renderList(j.result)}catch(_){}}
   try{
     const j=await api(PATH);
     renderList(j.result);
   }catch(e){
-    if(cached){loadedV=true;try{const w=document.createElement('div');w.className='msg';w.style.marginTop='10px';w.textContent='Réseau lent : prix affichés dès que possible (catalogue en cache).';L.appendChild(w)}catch(_){}}
-    else{
+    if(cached){
+      loadedV=true;
+      try{const w=document.createElement('div');w.className='msg';w.style.marginTop='10px';w.textContent='Réseau lent : catalogue affiché depuis le cache, les prix se mettent à jour dès que possible.';L.appendChild(w)}catch(_){}
+    }else{
       loadedV=false;
-      L.innerHTML=`<div class="msg err">Erreur API Printful : ${esc(e.message)}<br><small>Vérifie ta connexion puis réessaie.</small><br><button class="btn" id="retryV">Réessayer</button></div>`;
+      L.innerHTML=`<div class="msg err">Erreur API Printful : ${esc(e.message)}<br><small>Sur téléphone, certains opérateurs/réseaux bloquent les relais publics — réessaie, ou teste en Wi-Fi.</small><br><button class="btn" id="retryV">Réessayer</button></div>`;
       $('#retryV').onclick=()=>{loadedV=true;loadProducts()};
     }
   }
