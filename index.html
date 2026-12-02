@@ -49,6 +49,7 @@ label{display:block;font-size:14px;color:var(--mut)}
 .msg button{margin-top:10px}
 @media(max-width:700px){.det{grid-template-columns:1fr}.two{grid-template-columns:1fr}header{flex-wrap:wrap;height:auto;padding:10px 14px;gap:10px}nav{margin-left:0;order:3;width:100%;overflow:auto}.logo{font-size:19px}.cartbtn{margin-left:auto}h2{font-size:28px}}
 </style>
+<base target="_blank">
 </head>
 <body>
 <header>
@@ -94,13 +95,13 @@ const shipItem=c=>SHIP_INC[zoneOf(c)];
    Correctif mobile : les relais sont testés EN PARALLÈLE (le premier qui répond gagne),
    avec plusieurs relais de secours, puis un cache (appareil + Firestore) si tout échoue. */
 const PROXIES=[
+  u=>'https://api.allorigins.win/raw?url='+encodeURIComponent(u),
   u=>'https://corsproxy.io/?url='+encodeURIComponent(u),
   u=>'https://corsproxy.org/?url='+encodeURIComponent(u),
   u=>'https://api.codetabs.com/v1/proxy/?quest='+encodeURIComponent(u),
-  u=>'https://thingproxy.freeboard.io/fetch/'+u,
   u=>'https://cors.eu.org/'+u
 ];
-const fetchT=async(u,o,ms=10000)=>{const c=new AbortController(),t=setTimeout(()=>c.abort(),ms);try{return await fetch(u,{...o,signal:c.signal})}finally{clearTimeout(t)}};
+const fetchT=async(u,o,ms=15000)=>{const c=new AbortController(),t=setTimeout(()=>c.abort(),ms);try{return await fetch(u,{...o,signal:c.signal})}finally{clearTimeout(t)}};
 const CACHE={};            // chemin -> texte JSON (pour le cache Firestore)
 let cacheDirty=false;
 async function cacheGet(p){
@@ -126,10 +127,16 @@ async function api(p,opt={}){
     if(!r.ok||(j&&j.code&&j.code>=400)){const er=new Error((j.error&&j.error.message)||j.error||j.result||('HTTP '+r.status));er.api=(r.status===401||r.status===404||r.status===400)&&!!(j&&j.error);throw er}
     return {j,txt};
   });
+  // Remplace Promise.any (incompatible iOS < 14.5 et vieux Android)
+  const anyP=ps=>new Promise((res,rej)=>{
+    const errs=new Array(ps.length);let n=ps.length;
+    if(!n)return rej(new Error('aucun relais'));
+    ps.forEach((p,i)=>Promise.resolve(p).then(res,e=>{errs[i]=e;if(--n===0){const er=new Error('tous les relais ont échoué');er.errors=errs;rej(er)}}));
+  });
   let out;
   try{
     if(isGet){
-      out=await Promise.any(PROXIES.map(attempt));
+      out=await anyP(PROXIES.map(attempt));
     }else{ // POST : séquentiel pour ne jamais créer 2 commandes
       let last;for(const f of PROXIES){try{out=await attempt(f);break}catch(e){last=e;if(e.api)throw e}}
       if(!out)throw last||new Error('Aucun relais disponible');
@@ -211,16 +218,28 @@ async function loadPrices(list){
 }
 async function loadProducts(){
   const L=$('#list');L.innerHTML='<div class="msg">Chargement…</div>';
-  try{
-    const j=await api('/store/products?limit=100');
-    if(!j.result.length){L.innerHTML='<div class="msg">Aucun produit dans la boutique Printful pour l\'instant.</div>';return}
-    L.innerHTML=j.result.map(p=>`<div class="card" data-id="${p.id}"><img src="${esc(p.thumbnail_url||'')}" alt="" loading="lazy"><div><b>${esc(p.name)}</b><small>${p.variants} variante(s)</small><span class="pr ld" data-p="${p.id}">Prix…</span></div></div>`).join('');
-    loadPrices(j.result);
+  const PATH='/store/products?limit=100';
+  const renderList=list=>{
+    if(!list.length){L.innerHTML='<div class="msg">Aucun produit dans la boutique Printful pour l\'instant.</div>';return}
+    L.innerHTML=list.map(p=>`<div class="card" data-id="${p.id}"><img src="${esc(p.thumbnail_url||'')}" alt="" loading="lazy"><div><b>${esc(p.name)}</b><small>${p.variants} variante(s)</small><span class="pr ld" data-p="${p.id}">Prix…</span></div></div>`).join('');
+    loadPrices(list);
     L.querySelectorAll('.card').forEach(c=>c.onclick=()=>openProd(c.dataset.id));
+  };
+  // Mobile : afficher immédiatement le cache (localStorage ou Firestore) pendant que le réseau répond
+  const cached=await cacheGet(PATH);
+  if(cached){
+    try{const j=JSON.parse(cached);if(j.result&&j.result.length)renderList(j.result)}catch(_){}
+  }
+  try{
+    const j=await api(PATH);
+    renderList(j.result);
   }catch(e){
-    loadedV=false;
-    L.innerHTML=`<div class="msg err">Erreur API Printful : ${esc(e.message)}<br><small>Vérifie ta connexion puis réessaie.</small><br><button class="btn" id="retryV">Réessayer</button></div>`;
-    $('#retryV').onclick=()=>{loadedV=true;loadProducts()};
+    if(cached){loadedV=true;try{const w=document.createElement('div');w.className='msg';w.style.marginTop='10px';w.textContent='Réseau lent : prix affichés dès que possible (catalogue en cache).';L.appendChild(w)}catch(_){}}
+    else{
+      loadedV=false;
+      L.innerHTML=`<div class="msg err">Erreur API Printful : ${esc(e.message)}<br><small>Vérifie ta connexion puis réessaie.</small><br><button class="btn" id="retryV">Réessayer</button></div>`;
+      $('#retryV').onclick=()=>{loadedV=true;loadProducts()};
+    }
   }
 }
 const prevOf=v=>(v.files||[]).find(f=>f.type==='preview')?.preview_url||v.product?.image||'';
