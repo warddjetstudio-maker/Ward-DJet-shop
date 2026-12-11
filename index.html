@@ -93,6 +93,8 @@ const CORSPROXY_KEY='';
 const CONFIRM_ORDERS=true;
 /* Ton email : sert de secours si l'envoi à Printful échoue (lien « envoyer par e-mail » pour le client) */
 const CONTACT_EMAIL='';
+/* ID de ta boutique Printful (facultatif) : nécessaire seulement si ton token est « compte » et que tu as plusieurs boutiques */
+const PF_STORE_ID='';
 
 // Livraison INCLUSE dans le prix (par article). Modifie ces montants selon les tarifs Printful.
 const SHIP_INC={EU:5.90,GB:7.90,US:7.90,ROW:11.90};
@@ -132,7 +134,7 @@ async function cachePush(){
 }
 async function api(p,opt={}){
   const url='https://api.printful.com'+p,isGet=!opt.method||opt.method==='GET';
-  const o={...opt,headers:{...(opt.headers||{}),Authorization:'Bearer '+TOKEN}};
+  const o={...opt,headers:{...(opt.headers||{}),Authorization:'Bearer '+TOKEN,...(PF_STORE_ID?{'X-PF-Store-Id':PF_STORE_ID}:{})}};
   const anyP=ps=>new Promise((res,rej)=>{const errs=[];let n=ps.length;if(!n)return rej(new Error('aucun relais'));ps.forEach((p,i)=>Promise.resolve(p).then(res,e=>{errs[i]=e;if(--n===0){const er=new Error('tous les relais ont échoué');er.errors=errs;rej(er)}}))});
   const parseR=async r=>{
     const txt=await r.text();let j=null;
@@ -416,7 +418,7 @@ async function mountPay(){
         count:items.reduce((x,i)=>x+i.qty,0),subtotal:r2(total-cS),shipping:r2(cS),total,status:'Nouvelle',paid:true,paymentStatus:'Payée',paypalId:txn,source:'ward-djet-shop',
         printful:cl.length?JSON.stringify(po):'',createdLocal:new Date().toISOString()};
       cart=[];save();writeG({});if(loadedG&&gLoaded)renderGames();
-      let ref='',pf='',warn='',pfFail=false;
+      let ref='',pf='',warn='',pfFail=false,pfErr='';
       const gk=gl.filter(p=>/^https?:\/\//.test(p.url||'')).map(p=>`<br><a href="${esc(p.url)}" target="_blank" rel="noopener" style="color:var(--a)">⬇ Télécharger ${esc(p.name)}</a>`).join('');
       try{ref=await pushOrder(doc)}
       catch(e){warn+=` ⚠ Commande pas encore envoyée au Créateur (${esc(e.message)}) : elle est gardée sur cet appareil et repartira à la prochaine ouverture de la boutique.`}
@@ -425,10 +427,10 @@ async function mountPay(){
         try{pf=await sendPF(po)}
         catch(e){
           if(isDup(e))pf='';
-          else{const q=pfQ();q.push(po);pfSet(q);pfFail=true}   // renvoi automatique plus tard
+          else{const q=pfQ();q.push(po);pfSet(q);pfFail=true;pfErr=(e&&e.message)||'erreur inconnue';console.error('Printful /orders a échoué :',e)}   // renvoi automatique plus tard
         }
       }
-      B.innerHTML=`<div class="msg ${warn?'err':''}">✅ Paiement reçu${ref?' · commande '+ref:''}${pf?' · Printful #'+pf:''}. Merci !${gk}${pfFail?'<br><small>Ta commande est bien enregistrée, elle est transmise à l\'atelier dès que possible.</small>'+mailLink(po,txn):''}${warn?'<br>'+warn+'<br>Garde ce numéro de transaction : '+esc(txn):''}</div>`;
+      B.innerHTML=`<div class="msg ${warn?'err':''}">✅ Paiement reçu${ref?' · commande '+ref:''}${pf?' · Printful #'+pf:''}. Merci !${gk}${pfFail?'<br><small>Ta commande est bien enregistrée, elle est transmise à l\'atelier dès que possible.</small><br><small class="err">Détail technique : '+esc(pfErr)+'</small>'+mailLink(po,txn):''}${warn?'<br>'+warn+'<br>Garde ce numéro de transaction : '+esc(txn):''}</div>`;
     },
     onError:e=>{O.innerHTML='<span class="err">PayPal : '+esc(e&&e.message||'erreur')+'</span>'}
   }).render('#pp').catch(e=>{O.innerHTML='<span class="err">PayPal : '+esc(e&&e.message||'erreur')+'</span>'});
@@ -436,6 +438,7 @@ async function mountPay(){
 
 /* ================== DÉMARRAGE ================== */
 $('#openCart').onclick=()=>{renderCart();$('#mCart').classList.add('on')};
+window.testPF=()=>api('/store').then(r=>{console.log('Printful OK',r.result);return r.result},e=>{console.error('Printful KO :',e.message)});
 save();flushPending();flushPF();
 loadedV=true;loadProducts();
 </script>
