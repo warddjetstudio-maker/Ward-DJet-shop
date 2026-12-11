@@ -101,9 +101,9 @@ const zoneOf=c=>{c=(c||'FR').trim().toUpperCase();return EU_C.includes(c)?'EU':(
 const shipItem=c=>SHIP_INC[zoneOf(c)];
 
 /* ================== API PRINTFUL ==================
-   Printful n'autorise pas les appels directs depuis un navigateur (CORS), il faut un relais.
-   Lecture (GET) : relais testés en parallèle + cache. Commande (POST) : relais qui transmettent
-   le POST et l'en-tête Authorization, essayés un par un (corsproxy.io avec ta clé en premier). */
+   Lecture (GET) : appel direct d'abord, puis relais testés en parallèle + cache.
+   Commande (POST) : appel DIRECT à api.printful.com en premier (Printful l'accepte depuis le navigateur),
+   puis, seulement si le navigateur le bloque, relais essayés un par un. */
 const PROXIES=[
   u=>'https://api.allorigins.win/raw?url='+encodeURIComponent(u),
   u=>'https://corsproxy.io/?url='+encodeURIComponent(u)+(CORSPROXY_KEY?'&key='+CORSPROXY_KEY:''),
@@ -152,11 +152,11 @@ async function api(p,opt={}){
     if(!out)try{out=await wave(W1)}catch(e){}
     if(!out)try{out=await wave(W2)}catch(e){}
     if(!out)try{out=await wave(W1)}catch(e){}
-  }else{ // POST : un relais à la fois (corsproxy.io + clé d'abord) pour ne jamais créer 2 commandes
-    const POSTP=[PROXIES[1],PROXIES[2],PROXIES[3],PROXIES[4]];
+  }else{ // POST : appel direct d'abord, puis un relais à la fois pour ne jamais créer 2 commandes
+    const POSTP=[u=>u,PROXIES[1],PROXIES[2],PROXIES[3],PROXIES[4]];
     for(const f of POSTP){
       try{out=await attempt(f,url,o);break}
-      catch(e){lastErr=e;try{tr.push(new URL(f('x')).hostname+' : '+e.message)}catch(_){}if(e.api)throw e}
+      catch(e){lastErr=e;try{tr.push((f('https://x.y/')==='https://x.y/'?'direct':new URL(f('https://x.y/')).hostname)+' : '+e.message)}catch(_){}if(e.api)throw e}
     }
   }
   if(!out){
@@ -198,7 +198,7 @@ const writeG=o=>{try{localStorage.setItem('wds_games',JSON.stringify(o))}catch(e
 const gQty=()=>Object.keys(readG()).length;
 let gProducts=[],gLoaded=false,loadedG=false,loadedV=false;
 const save=()=>{try{localStorage.setItem('wds_cart',JSON.stringify(cart))}catch(e){}$('#cnt').textContent=cart.reduce((a,i)=>a+i.q,0)+gQty()};
-const FV={cn:'',ce:'',cp:'',ca:'',cz:'',cc:'',cy:'FR'};
+const FV={cn:'',ce:'',cp:'',ca:'',cz:'',cc:'',cy:'FR',cs:''};
 const unit=i=>i.price+shipItem(FV.cy);
 const cartTot=()=>cart.reduce((a,i)=>a+unit(i)*i.q,0);
 const cartShip=()=>cart.reduce((a,i)=>a+shipItem(FV.cy)*i.q,0);
@@ -325,7 +325,7 @@ async function renderCart(){
    <div class="two"><input id="cn" placeholder="Nom complet" autocomplete="name"><input id="ce" type="email" placeholder="Email" autocomplete="email"></div>
    <input id="cp" type="tel" placeholder="Téléphone (facultatif)" autocomplete="tel">
    <input id="ca" placeholder="Adresse" autocomplete="street-address"><div class="two"><input id="cz" placeholder="Code postal" autocomplete="postal-code"><input id="cc" placeholder="Ville" autocomplete="address-level2"></div>
-   <input id="cy" placeholder="Pays (code, ex : FR)" value="FR" maxlength="2" autocomplete="country">
+   <div class="two"><input id="cy" placeholder="Pays (code, ex : FR)" value="FR" maxlength="2" autocomplete="country"><input id="cs" placeholder="État/Province (US, CA, AU seulement)" maxlength="3" autocomplete="address-level1"></div>
    <div id="omsg" style="margin:10px 0"></div><div id="pp"></div>`;
   Object.keys(FV).forEach(k=>{const el=$('#'+k);el.value=FV[k];el.oninput=()=>{FV[k]=el.value;if(k==='cy')updTotal()}});
   B.querySelectorAll('[data-gd]').forEach(b=>b.onclick=()=>{const c=readG();delete c[b.dataset.gd];writeG(c);renderCart();if(loadedG&&gLoaded)renderGames()});
@@ -354,13 +354,23 @@ async function flushPending(){
   try{localStorage.setItem('wds_pending',JSON.stringify(left))}catch(e){}
 }
 
-/* ================== ENVOI À PRINTFUL (avec file d'attente automatique) ================== */
+/* ================== ENVOI À PRINTFUL (automatique, avec nouvelles tentatives + file d'attente) ================== */
 const pfQ=()=>{try{return JSON.parse(localStorage.getItem('wds_pf')||'[]')}catch(e){return[]}};
 const pfSet=q=>{try{localStorage.setItem('wds_pf',JSON.stringify(q))}catch(e){}};
 const isDup=e=>/exist|already|duplicate/i.test((e&&e.message)||'');
 async function sendPF(po){
-  const r=await api('/orders?confirm='+(CONFIRM_ORDERS?'true':'false'),{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(po)});
-  return r.result.id;
+  let last;
+  for(let t=0;t<3;t++){
+    try{
+      const r=await api('/orders?confirm='+(CONFIRM_ORDERS?'true':'false'),{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(po)});
+      return r.result.id;
+    }catch(e){
+      last=e;
+      if(isDup(e)||e.api)throw e;   // doublon (external_id déjà connu) ou refus Printful : inutile de réessayer
+      await new Promise(r=>setTimeout(r,1500*(t+1)));
+    }
+  }
+  throw last;
 }
 // Renvoie à chaque ouverture de la boutique les commandes qui n'ont pas pu partir
 async function flushPF(){
@@ -382,10 +392,11 @@ async function mountPay(){
   const O=$('#omsg');if(!$('#pp'))return;
   try{await loadPP();if(!window.paypal||!paypal.Buttons)throw new Error('SDK non initialisé')}catch(e){ppP=null;O.innerHTML='<span class="err">PayPal indisponible ('+esc(e.message)+')</span>';return}
   if(!$('#pp'))return;
-  const ok=()=>FV.cn.trim()&&/\S+@\S+\.\S+/.test(FV.ce)&&(!cart.length||(FV.ca.trim()&&FV.cc.trim()&&FV.cz.trim()&&FV.cy.trim().length===2));
+  const needState=()=>['US','CA','AU'].includes(FV.cy.trim().toUpperCase());
+  const ok=()=>FV.cn.trim()&&/\S+@\S+\.\S+/.test(FV.ce)&&(!cart.length||(FV.ca.trim()&&FV.cc.trim()&&FV.cz.trim()&&FV.cy.trim().length===2&&(!needState()||FV.cs.trim())));
   paypal.Buttons({
     onClick:(d,a)=>{
-      if(!ok()){O.innerHTML='<span class="err">Remplis tous les champs (email compris).</span>';return a.reject()}
+      if(!ok()){O.innerHTML='<span class="err">Remplis tous les champs (email compris'+(cart.length&&needState()?', et État/Province pour ce pays':'')+').</span>';return a.reject()}
       if(cart.some(i=>i.cur!=='EUR')){O.innerHTML='<span class="err">Les vêtements doivent être en EUR dans Printful.</span>';return a.reject()}
       O.textContent='';
     },
@@ -394,6 +405,8 @@ async function mountPay(){
       const cap=await a.order.capture(),c=cap.purchase_units?.[0]?.payments?.captures?.[0]||{},txn=c.id||d.orderID,B=$('#cartBody');
       const gl=gLines().slice(),gT=gTot(),cl=cart.slice(),cS=cl.length?cartShip():0,cT=cl.length?cartTot():0,total=r2(cT+gT);
       const cy=FV.cy.trim().toUpperCase(),rec={name:FV.cn.trim(),email:FV.ce.trim(),address1:FV.ca.trim(),city:FV.cc.trim(),zip:FV.cz.trim(),country_code:cy};
+      if(FV.cp.trim())rec.phone=FV.cp.trim();
+      if(FV.cs.trim())rec.state_code=FV.cs.trim().toUpperCase();
       const items=[...cl.map(i=>({name:i.name+' (vêtement, livraison incluse)',price:r2(unit(i)),qty:i.q,type:'vetement',syncVariantId:i.id,variantId:i.vid})),...gl.map(p=>({id:p.id,name:p.name,price:+p.price||0,qty:1,type:'jeu'}))];
       // Commande Printful prête à envoyer (aussi sauvegardée dans Firestore pour pouvoir la refaire à la main)
       const po={external_id:String(txn).slice(0,32),recipient:{...rec},shipping:'STANDARD',
@@ -408,6 +421,7 @@ async function mountPay(){
       try{ref=await pushOrder(doc)}
       catch(e){warn+=` ⚠ Commande pas encore envoyée au Créateur (${esc(e.message)}) : elle est gardée sur cet appareil et repartira à la prochaine ouverture de la boutique.`}
       if(cl.length){
+        // Envoi AUTOMATIQUE à Printful dès que le paiement est capturé
         try{pf=await sendPF(po)}
         catch(e){
           if(isDup(e))pf='';
